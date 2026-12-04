@@ -1,5 +1,6 @@
 import configparser
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -18,6 +19,12 @@ TWO_SECOND_PIXELS = [
     (1, 0), (4, 0), (6, 1), (6, 4),
     (4, 7), (2, 9), (0, 11), (4, 12),
 ]
+TWO_SECOND_COLOR = 0xFFC8C8
+TWO_SECOND_TOLERANCE = 35
+SKILL_BAR_RGB = (0x00, 0xA1, 0xA1)
+SKILL_BAR_TOLERANCE = 25
+SHELL_DONE_MARKER = "__IRUNA_DONE__"
+SHELL_DONE_PATTERN = re.compile(rf"{SHELL_DONE_MARKER} (\d+)")
 
 
 class IrunaMacro:
@@ -36,6 +43,10 @@ class IrunaMacro:
         self.worker = None
         self.running = True
         self.screen = mss.MSS()
+        self.adb_shell: subprocess.Popen | None = None
+        self.adb_shell_serial = ""
+        self.adb_shell_output: queue.Queue[str | None] = queue.Queue()
+        self.adb_shell_lock = threading.Lock()
 
     def start(self):
         if self.automation_active:
@@ -124,23 +135,42 @@ class IrunaMacro:
         scale_y = win_height / 523
         required_matches = 7
 
-        for y_offset in (-1, 0, 1):
-            for x_offset in (-1, 0, 1):
-                matches = 0
-                start_x = win_x + round(392 * scale_x) + round(x_offset * scale_x)
-                start_y = win_y + round(103 * scale_y) + round(y_offset * scale_y)
+        origins = [
+            (
+                win_x + round(392 * scale_x) + round(x_offset * scale_x),
+                win_y + round(103 * scale_y) + round(y_offset * scale_y),
+            )
+            for y_offset in (-1, 0, 1)
+            for x_offset in (-1, 0, 1)
+        ]
+        offsets = [
+            (round(pixel_x * scale_x), round(pixel_y * scale_y))
+            for pixel_x, pixel_y in TWO_SECOND_PIXELS
+        ]
 
-                for index, (pixel_x, pixel_y) in enumerate(TWO_SECOND_PIXELS):
-                    x = start_x + round(pixel_x * scale_x)
-                    y = start_y + round(pixel_y * scale_y)
-                    color = self.get_pixel(x, y)
-                    if color is not None and self.is_color_near(color, 0xFFC8C8, 35):
-                        matches += 1
-                    if matches + len(TWO_SECOND_PIXELS) - index < required_matches:
-                        break
+        left = min(x for x, _ in origins) + min(dx for dx, _ in offsets)
+        top = min(y for _, y in origins) + min(dy for _, dy in offsets)
+        right = max(x for x, _ in origins) + max(dx for dx, _ in offsets) + 1
+        bottom = max(y for _, y in origins) + max(dy for _, dy in offsets) + 1
+        shot = self.screen.grab({
+            "left": left,
+            "top": top,
+            "width": right - left,
+            "height": bottom - top,
+        })
 
-                if matches >= required_matches:
-                    return True
+        for origin_x, origin_y in origins:
+            matches = 0
+            for index, (dx, dy) in enumerate(offsets):
+                r, g, b = shot.pixel(origin_x + dx - left, origin_y + dy - top)[:3]
+                color = (r << 16) | (g << 8) | b
+                if self.is_color_near(color, TWO_SECOND_COLOR, TWO_SECOND_TOLERANCE):
+                    matches += 1
+                if matches + len(offsets) - index < required_matches:
+                    break
+
+            if matches >= required_matches:
+                return True
 
         return False
 
@@ -157,11 +187,15 @@ class IrunaMacro:
             "height": max(1, bottom - top),
         })
 
-        for y in range(shot.height):
-            for x in range(shot.width):
-                r, g, b = shot.pixel(x, y)[:3]
-                if self.is_color_near((r << 16) | (g << 8) | b, 0x00A1A1, 25):
-                    return True
+        target_r, target_g, target_b = SKILL_BAR_RGB
+        raw = shot.raw
+        for i in range(0, len(raw), 4):
+            if (
+                abs(raw[i + 2] - target_r) <= SKILL_BAR_TOLERANCE
+                and abs(raw[i + 1] - target_g) <= SKILL_BAR_TOLERANCE
+                and abs(raw[i] - target_b) <= SKILL_BAR_TOLERANCE
+            ):
+                return True
         return False
 
     def scaled_region(self, left, top, right, bottom):
@@ -180,11 +214,6 @@ class IrunaMacro:
             win_x + round(right * win_width / 897),
             win_y + round(bottom * win_height / 523),
         )
-
-    def get_pixel(self, x, y):
-        shot = self.screen.grab({"left": x, "top": y, "width": 1, "height": 1})
-        r, g, b = shot.pixel(0, 0)[:3]
-        return (r << 16) | (g << 8) | b
 
     @staticmethod
     def is_color_near(color, target, tolerance):
@@ -320,21 +349,83 @@ class IrunaMacro:
         shell_command = (f"; usleep {TAP_INTERVAL_US}; ").join(commands)
         return self.send_adb_shell(shell_command)
 
-    def send_adb_shell(self, shell_command, timeout=10):
+    def open_adb_shell(self) -> bool:
+        self.close_adb_shell()
+        try:
+            process = subprocess.Popen(
+                [ADB_PATH, "-s", self.adb_serial, "shell"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError:
+            return False
+
+        output: queue.Queue[str | None] = queue.Queue()
+        threading.Thread(
+            target=self.read_adb_shell, args=(process, output), daemon=True
+        ).start()
+        self.adb_shell = process
+        self.adb_shell_serial = self.adb_serial
+        self.adb_shell_output = output
+        return True
+
+    @staticmethod
+    def read_adb_shell(process: subprocess.Popen, output: queue.Queue[str | None]) -> None:
+        if process.stdout is not None:
+            for line in process.stdout:
+                output.put(line.decode(errors="replace").strip())
+        output.put(None)
+
+    def close_adb_shell(self) -> None:
+        if self.adb_shell is None:
+            return
+        try:
+            self.adb_shell.kill()
+        except OSError:
+            pass
+        self.adb_shell = None
+
+    def send_adb_shell(self, shell_command: str, timeout: float = 10) -> bool:
         if not self.adb_serial:
             return False
 
-        try:
-            result = subprocess.run(
-                [ADB_PATH, "-s", self.adb_serial, "shell", shell_command],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout,
-                check=False,
-            )
-            return result.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            return False
+        with self.adb_shell_lock:
+            if (
+                self.adb_shell is None
+                or self.adb_shell.poll() is not None
+                or self.adb_shell_serial != self.adb_serial
+            ):
+                if not self.open_adb_shell():
+                    return False
+
+            shell = self.adb_shell
+            if shell is None or shell.stdin is None:
+                return False
+
+            line = f"{shell_command}; echo {SHELL_DONE_MARKER} $?\n"
+            try:
+                shell.stdin.write(line.encode())
+                shell.stdin.flush()
+            except (OSError, ValueError):
+                self.close_adb_shell()
+                return False
+
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                try:
+                    output = self.adb_shell_output.get(timeout=max(0, remaining))
+                except queue.Empty:
+                    output = None
+                if output is None:
+                    self.close_adb_shell()
+                    return False
+
+                match = SHELL_DONE_PATTERN.fullmatch(output)
+                if match:
+                    return match.group(1) == "0"
 
     @staticmethod
     def show_status(message):

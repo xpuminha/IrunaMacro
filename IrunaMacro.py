@@ -73,7 +73,7 @@ class IrunaMacro:
                     if not self.send_nox_taps([0x51] * 6):
                         self.stop("Falha ao enviar Q ao Nox.")
                         break
-                    self.automation_phase = "wait-1sec"
+                    self.automation_phase = "wait-2sec"
                     self.show_status("Q,Q x3 enviado; tocando W ate 2sec.")
                 time.sleep(0.005)
 
